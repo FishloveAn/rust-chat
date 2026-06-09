@@ -1,4 +1,4 @@
-const MAX_LINE_BYTES: usize = 4096;
+pub const MAX_LINE_BYTES: usize = 4096;
 const MAX_TEXT_BYTES: usize = 1000;
 
 #[derive(Debug, PartialEq, Eq)]

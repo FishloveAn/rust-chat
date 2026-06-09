@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rust_chat::protocol::{
-    ClientCommand, ServerMessage, encode_server_message, is_valid_nickname, parse_client_command,
-    parse_error_message,
+    ClientCommand, MAX_LINE_BYTES, ServerMessage, encode_server_message, is_valid_nickname,
+    parse_client_command, parse_error_message,
 };
 
 struct FirstCommandResult {
@@ -30,7 +30,7 @@ enum Delivery {
 type OnlineUsers = Arc<Mutex<HashSet<String>>>;
 type ClientWriters = Arc<Mutex<HashMap<String, TcpStream>>>;
 
-// 启动聊天室服务端，目前会为每个客户端连接启动一个独立线程。
+// 启动聊天室服务端：每个客户端连接由一个独立线程处理。
 fn main() -> io::Result<()> {
     let bind_addr = read_bind_addr()?;
     let listener = TcpListener::bind(&bind_addr)?;
@@ -66,9 +66,10 @@ fn handle_client(
 ) -> io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
 
-    reader.read_line(&mut line)?;
+    let Some(line) = read_protocol_line(&mut reader)? else {
+        return Ok(());
+    };
     println!("received: {line:?}");
 
     let first_result = handle_first_command(&line, &online_users);
@@ -85,13 +86,9 @@ fn handle_client(
     broadcast_message_except(&client_writers, &join_message, &nickname);
 
     loop {
-        line.clear();
-
-        let read_bytes = reader.read_line(&mut line)?;
-        if read_bytes == 0 {
+        let Some(line) = read_protocol_line(&mut reader)? else {
             break;
-        }
-
+        };
         println!("received: {line:?}");
 
         let old_nickname = nickname.clone();
@@ -121,6 +118,49 @@ fn handle_client(
     Ok(())
 }
 
+// 读取一行协议消息，并在读取阶段限制最大长度，避免超长行占用过多内存。
+fn read_protocol_line(reader: &mut BufReader<TcpStream>) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let max_wire_bytes = MAX_LINE_BYTES + 2;
+
+    loop {
+        let mut byte = [0_u8; 1];
+        let read_bytes = reader.read(&mut byte)?;
+
+        if read_bytes == 0 {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+
+        bytes.push(byte[0]);
+
+        if byte[0] == b'\n' {
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+
+        if bytes.len() > max_wire_bytes {
+            drain_until_line_end(reader)?;
+            let overlong_line = format!("{}\n", "x".repeat(MAX_LINE_BYTES + 1));
+
+            return Ok(Some(overlong_line));
+        }
+    }
+}
+
+fn drain_until_line_end(reader: &mut BufReader<TcpStream>) -> io::Result<()> {
+    loop {
+        let mut byte = [0_u8; 1];
+        let read_bytes = reader.read(&mut byte)?;
+
+        if read_bytes == 0 || byte[0] == b'\n' {
+            return Ok(());
+        }
+    }
+}
+
 // 从命令行读取服务端监听地址，例如：127.0.0.1:7070。
 fn read_bind_addr() -> io::Result<String> {
     env::args().nth(1).ok_or_else(|| {
@@ -131,7 +171,7 @@ fn read_bind_addr() -> io::Result<String> {
     })
 }
 
-// 处理客户端连接后的第一条命令；按照协议要求，第一条必须是 HELLO。
+// 处理客户端连接后的第一条命令；协议要求第一条必须是 HELLO。
 fn handle_first_command(line: &str, online_users: &OnlineUsers) -> FirstCommandResult {
     let command = match parse_client_command(line) {
         Ok(command) => command,
@@ -159,10 +199,15 @@ fn handle_first_command(line: &str, online_users: &OnlineUsers) -> FirstCommandR
                 return reject_first_command("NICK_IN_USE", "nickname already in use");
             }
 
+            let mut response = encode_server_message(&ServerMessage::Welcome {
+                nickname: nickname.clone(),
+            });
+            response.push_str(&encode_server_message(&ServerMessage::Users {
+                nicknames: list_online_users(online_users),
+            }));
+
             FirstCommandResult {
-                response: encode_server_message(&ServerMessage::Welcome {
-                    nickname: nickname.clone(),
-                }),
+                response,
                 nickname: Some(nickname),
             }
         }
@@ -181,7 +226,7 @@ fn reject_first_command(code: &str, message: &str) -> FirstCommandResult {
     }
 }
 
-// 处理已经完成 HELLO 注册之后的命令；当前实现 PING、共享 WHO、SAY、NICK 和 QUIT。
+// 处理已经完成 HELLO 注册后的命令。
 fn handle_registered_command(
     line: &str,
     nickname: &mut String,
@@ -305,36 +350,70 @@ fn rename_client_writer(client_writers: &ClientWriters, old_nickname: &str, new_
 
 // 向所有在线客户端发送同一条协议消息。
 fn broadcast_message(client_writers: &ClientWriters, message: &str) {
+    let recipients = collect_client_writers(client_writers, None);
+    write_to_recipients(client_writers, recipients, message);
+}
+
+fn collect_client_writers(
+    client_writers: &ClientWriters,
+    excluded_nickname: Option<&str>,
+) -> Vec<(String, TcpStream)> {
+    let writers = client_writers
+        .lock()
+        .expect("client writers mutex poisoned");
+
+    writers
+        .iter()
+        .filter(|(nickname, _)| excluded_nickname != Some(nickname.as_str()))
+        .filter_map(|(nickname, writer)| match writer.try_clone() {
+            Ok(writer) => Some((nickname.clone(), writer)),
+            Err(error) => {
+                eprintln!("clone client writer error for {nickname}: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+fn write_to_recipients(
+    client_writers: &ClientWriters,
+    recipients: Vec<(String, TcpStream)>,
+    message: &str,
+) {
+    let mut failed_nicknames = Vec::new();
+
+    for (nickname, mut writer) in recipients {
+        if let Err(error) = writer.write_all(message.as_bytes()) {
+            eprintln!("broadcast error for {nickname}: {error}");
+            failed_nicknames.push(nickname);
+        }
+    }
+
+    remove_failed_client_writers(client_writers, failed_nicknames);
+}
+
+fn remove_failed_client_writers(client_writers: &ClientWriters, failed_nicknames: Vec<String>) {
+    if failed_nicknames.is_empty() {
+        return;
+    }
+
     let mut writers = client_writers
         .lock()
         .expect("client writers mutex poisoned");
 
-    for writer in writers.values_mut() {
-        if let Err(error) = writer.write_all(message.as_bytes()) {
-            eprintln!("broadcast error: {error}");
-        }
+    for nickname in failed_nicknames {
+        writers.remove(&nickname);
     }
 }
 
-// 向除了指定昵称之外的所有在线客户端发送消息，JOIN 通知会用到它。
+// 向指定昵称以外的所有在线客户端发送消息，JOIN 通知会用到它。
 fn broadcast_message_except(
     client_writers: &ClientWriters,
     message: &str,
     excluded_nickname: &str,
 ) {
-    let mut writers = client_writers
-        .lock()
-        .expect("client writers mutex poisoned");
-
-    for (nickname, writer) in writers.iter_mut() {
-        if nickname == excluded_nickname {
-            continue;
-        }
-
-        if let Err(error) = writer.write_all(message.as_bytes()) {
-            eprintln!("broadcast error: {error}");
-        }
-    }
+    let recipients = collect_client_writers(client_writers, Some(excluded_nickname));
+    write_to_recipients(client_writers, recipients, message);
 }
 
 // 生成普通命令的响应结果；默认响应后继续保持连接。
@@ -357,25 +436,30 @@ impl RegisteredCommandResult {
 #[cfg(test)]
 mod tests {
     use super::{
-        OnlineUsers, handle_first_command, handle_registered_command, list_online_users,
-        remove_online_user,
+        ClientWriters, OnlineUsers, add_client_writer, handle_client, handle_first_command,
+        handle_registered_command, list_online_users, read_protocol_line,
+        remove_failed_client_writers, remove_online_user,
     };
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
     // 创建一个空的在线用户表，方便每个测试独立运行。
     fn new_online_users() -> OnlineUsers {
         Arc::new(Mutex::new(HashSet::new()))
     }
 
-    // 测试合法 HELLO 会得到 WELCOME 响应。
+    // 测试合法 HELLO 会得到 WELCOME 和当前在线用户列表。
     #[test]
     fn handles_valid_hello() {
         let online_users = new_online_users();
         let result = handle_first_command("HELLO 1 alice\n", &online_users);
 
         assert_eq!(result.nickname, Some("alice".to_string()));
-        assert_eq!(result.response, "WELCOME 1 alice\n");
+        assert_eq!(result.response, "WELCOME 1 alice\nUSERS alice\n");
         assert_eq!(list_online_users(&online_users), vec!["alice".to_string()]);
     }
 
@@ -449,7 +533,7 @@ mod tests {
         assert_eq!(result.response, "PONG\n");
     }
 
-    // 测试注册成功之后，WHO 会返回当前单个在线用户。
+    // 测试注册成功之后，WHO 会返回当前在线用户。
     #[test]
     fn handles_who_after_hello() {
         let online_users = new_online_users();
@@ -549,5 +633,121 @@ mod tests {
         remove_online_user(&online_users, "alice");
 
         assert!(list_online_users(&online_users).is_empty());
+    }
+
+    // 测试读取阶段会限制超长协议行，并把它交给解析层返回 BAD_FORMAT。
+    #[test]
+    fn protocol_reader_limits_overlong_lines() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("read test listener addr");
+        let writer_thread = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect test listener");
+            writeln!(stream, "{}", "x".repeat(5000)).expect("write overlong line");
+        });
+
+        let (stream, _) = listener.accept().expect("accept test stream");
+        let mut reader = BufReader::new(stream);
+        let line = read_protocol_line(&mut reader)
+            .expect("read protocol line")
+            .expect("line should exist");
+
+        writer_thread.join().expect("writer thread should finish");
+        assert!(line.len() > super::MAX_LINE_BYTES);
+    }
+
+    // 测试失败昵称会从客户端写入表里清理掉。
+    #[test]
+    fn removes_failed_client_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("read test listener addr");
+        let stream = TcpStream::connect(addr).expect("connect test listener");
+        let (_peer, _) = listener.accept().expect("accept test stream");
+
+        let client_writers: ClientWriters = Arc::new(Mutex::new(HashMap::new()));
+        add_client_writer(&client_writers, "alice", stream);
+
+        remove_failed_client_writers(&client_writers, vec!["alice".to_string()]);
+
+        let writers = client_writers
+            .lock()
+            .expect("client writers mutex poisoned");
+        assert!(!writers.contains_key("alice"));
+    }
+
+    // 端到端覆盖最低验收流程：加入、互聊、查询、改名和退出通知。
+    #[test]
+    fn runs_two_client_chat_flow_over_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test chat server");
+        let addr = listener.local_addr().expect("read chat server addr");
+        let online_users = Arc::new(Mutex::new(HashSet::new()));
+        let client_writers: ClientWriters = Arc::new(Mutex::new(HashMap::new()));
+
+        let server_thread = {
+            let online_users = Arc::clone(&online_users);
+            let client_writers = Arc::clone(&client_writers);
+
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().expect("accept chat client");
+                    let online_users = Arc::clone(&online_users);
+                    let client_writers = Arc::clone(&client_writers);
+
+                    thread::spawn(move || {
+                        handle_client(stream, online_users, client_writers)
+                            .expect("handle chat client");
+                    });
+                }
+            })
+        };
+
+        let mut alice = connect_test_client(addr.to_string(), "alice");
+        assert_eq!(read_line(&mut alice), "WELCOME 1 alice\n");
+        assert_eq!(read_line(&mut alice), "USERS alice\n");
+
+        let mut bob = connect_test_client(addr.to_string(), "bob");
+        assert_eq!(read_line(&mut bob), "WELCOME 1 bob\n");
+        assert_eq!(read_line(&mut bob), "USERS alice,bob\n");
+        assert_eq!(read_line(&mut alice), "JOIN bob\n");
+
+        write!(alice.get_mut(), "SAY hello bob\n").expect("alice says hello");
+        assert_eq!(read_line(&mut alice), "MSG alice hello bob\n");
+        assert_eq!(read_line(&mut bob), "MSG alice hello bob\n");
+
+        write!(bob.get_mut(), "SAY hello alice\n").expect("bob says hello");
+        assert_eq!(read_line(&mut alice), "MSG bob hello alice\n");
+        assert_eq!(read_line(&mut bob), "MSG bob hello alice\n");
+
+        write!(bob.get_mut(), "WHO\n").expect("bob asks who");
+        assert_eq!(read_line(&mut bob), "USERS alice,bob\n");
+
+        write!(bob.get_mut(), "NICK bobby\n").expect("bob renames");
+        assert_eq!(read_line(&mut alice), "RENAME bob bobby\n");
+        assert_eq!(read_line(&mut bob), "RENAME bob bobby\n");
+
+        write!(bob.get_mut(), "QUIT\n").expect("bob quits");
+        assert_eq!(read_line(&mut bob), "BYE bye\n");
+        assert_eq!(read_line(&mut alice), "LEAVE bobby\n");
+
+        write!(alice.get_mut(), "QUIT\n").expect("alice quits");
+        assert_eq!(read_line(&mut alice), "BYE bye\n");
+        server_thread
+            .join()
+            .expect("server accept loop should finish");
+    }
+
+    fn connect_test_client(addr: String, nickname: &str) -> BufReader<TcpStream> {
+        let mut stream = TcpStream::connect(addr).expect("connect chat server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        writeln!(stream, "HELLO 1 {nickname}").expect("send hello");
+
+        BufReader::new(stream)
+    }
+
+    fn read_line(reader: &mut BufReader<TcpStream>) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read test line");
+        line
     }
 }

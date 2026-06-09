@@ -29,6 +29,9 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    let users_line = read_server_line(&mut reader)?;
+    print!("{}", format_server_line(&users_line));
+
     let reader_thread = thread::spawn(move || read_server_loop(reader));
     let stdin = io::stdin();
 
@@ -76,7 +79,7 @@ fn read_args() -> io::Result<(String, String)> {
     }
 }
 
-// 从服务端读取一行响应；如果读到 0 字节，表示连接已经被服务端关闭。
+// 从服务端读取一行响应；读到 0 字节表示连接已被服务端关闭。
 fn read_server_line(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
     let mut line = String::new();
     let read_bytes = reader.read_line(&mut line)?;
@@ -91,7 +94,7 @@ fn read_server_line(reader: &mut BufReader<TcpStream>) -> io::Result<String> {
     Ok(line)
 }
 
-// 后台持续读取服务端消息；广播消息会通过这里实时打印出来。
+// 后台持续读取服务端消息，广播消息会通过这里实时打印出来。
 fn read_server_loop(mut reader: BufReader<TcpStream>) -> io::Result<()> {
     loop {
         let mut line = String::new();
